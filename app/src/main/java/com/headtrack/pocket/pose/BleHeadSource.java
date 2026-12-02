@@ -27,10 +27,13 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 
 /**
@@ -70,6 +73,11 @@ public final class BleHeadSource implements HeadSource {
     private int cccdToken;
     private String strongestAddress;
     private int strongestRssi = Integer.MIN_VALUE;
+
+    /** 疑似"一订阅就踢人"的特征，重连后跳过 */
+    private final Set<String> blacklist = new HashSet<>();
+    private String lastCccdUuid;
+    private int reconnectAttempts;
 
     public BleHeadSource(Context context) {
         this.context = context.getApplicationContext();
@@ -115,6 +123,9 @@ public final class BleHeadSource implements HeadSource {
         discovered.clear();
         lengthHits.clear();
         subscribed.clear();
+        blacklist.clear();
+        reconnectAttempts = 0;
+        lastCccdUuid = null;
         cccdIndex = 0;
         strongestAddress = null;
         strongestRssi = Integer.MIN_VALUE;
@@ -284,12 +295,33 @@ public final class BleHeadSource implements HeadSource {
                     status("discoverServices 权限不足");
                 }
             } else if (newState == BluetoothGatt.STATE_DISCONNECTED) {
-                status("连接断开 status=" + status);
+                String culprit = lastCccdUuid;
+                status("连接断开 status=" + status
+                        + (status == 19 ? "（对端主动踢开）" : ""));
+                BluetoothDevice dev = g != null ? g.getDevice() : null;
                 if (g != null) {
                     g.close();
                 }
-                if (!userStopped) {
-                    gatt = null;
+                gatt = null;
+
+                if (!userStopped && dev != null) {
+                    // 通常是某条特征一订阅就被固件踢掉：拉黑它，换个顺序再来
+                    if (culprit != null) {
+                        blacklist.add(culprit);
+                        AppLog.w(TAG, "疑似 " + culprit + " 触发断开，已拉黑");
+                    }
+                    if (reconnectAttempts < 5) {
+                        reconnectAttempts++;
+                        AppLog.i(TAG, "第 " + reconnectAttempts + " 次自动重连，剩余通道 "
+                                + (subscribed.size() - blacklist.size()) + " 个");
+                        main.postDelayed(() -> {
+                            if (!userStopped && gatt == null) {
+                                connect(dev);
+                            }
+                        }, 1200);
+                    } else {
+                        status("连续断开 5 次，停止重连");
+                    }
                 }
             }
         }
@@ -355,12 +387,32 @@ public final class BleHeadSource implements HeadSource {
                 int props = ch.getProperties();
                 boolean notifiable = (props & BluetoothGattCharacteristic.PROPERTY_NOTIFY) != 0
                         || (props & BluetoothGattCharacteristic.PROPERTY_INDICATE) != 0;
-                if (notifiable && subscribed.size() < 24) {
+                if (!notifiable) {
+                    continue;
+                }
+                if (blacklist.contains(ch.getUuid().toString())) {
+                    AppLog.w(TAG, "跳过黑名单特征 " + shortUuid(ch.getUuid()));
+                    continue;
+                }
+                if (subscribed.size() < 24) {
                     subscribed.add(ch);
                 }
             }
         }
+        // 厂商自定义通道优先，标准服务靠后，已知会踢人的 0xAF02 放最后
+        subscribed.sort(Comparator.comparingInt(this::priority));
         AppLog.i(TAG, "准备订阅 " + subscribed.size() + " 个可通知特征");
+    }
+
+    private int priority(BluetoothGattCharacteristic ch) {
+        String uuid = ch.getUuid().toString();
+        if (uuid.startsWith("0000af02")) {
+            return 200;
+        }
+        if (uuid.startsWith("0000180")) {
+            return 100;
+        }
+        return 0;
     }
 
     private void enableNextNotification() {
@@ -375,6 +427,7 @@ public final class BleHeadSource implements HeadSource {
                 continue;
             }
             final int token = ++cccdToken;
+            lastCccdUuid = ch.getUuid().toString();
             try {
                 gatt.setCharacteristicNotification(ch, true);
                 boolean indicate =
