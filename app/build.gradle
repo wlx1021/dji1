@@ -1,0 +1,40 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'com.headtrack.pocket'
+    compileSdk 35
+
+    defaultConfig {
+        applicationId "com.headtrack.pocket"
+        minSdk 26
+        targetSdk 35
+        versionCode 1
+        versionName "0.1.0"
+    }
+
+    buildTypes {
+        debug {
+            minifyEnabled false
+        }
+        release {
+            minifyEnabled false
+            // 用 debug 签名，保证 assembleRelease 也能直接装上
+            signingConfig signingConfigs.debug
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    lint {
+        abortOnError false
+        checkReleaseBuilds false
+    }
+}
+
+// 本工程刻意不引入任何第三方依赖（无 AndroidX / 无 Compose），
+// 只依赖 Android Framework API，从而把构建失败的变量降到最低。
